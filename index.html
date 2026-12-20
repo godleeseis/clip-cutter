@@ -27,9 +27,9 @@ header h1{font-size:16px;font-weight:600;margin:0 auto 0 4px}
 #bar span{flex:1}#bar b{font-weight:500}#bar i{color:var(--dim);font-style:normal}
 #play{font-size:0}
 #play svg{width:26px;height:26px;fill:var(--ink)}
-#tl{position:relative;flex:0 0 150px;overflow:hidden;touch-action:pan-x}
+#tl{position:relative;flex:0 0 150px;overflow:hidden;touch-action:none}
 #tl canvas{position:absolute;inset:0;width:100%;height:100%}
-#sc{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;touch-action:pan-x}
+#sc{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;touch-action:none}
 #sc::-webkit-scrollbar{display:none}
 #sp{height:100%}
 #hint{flex:none;color:var(--dim);font-size:12px;text-align:center;padding:2px 12px 4px}
@@ -260,7 +260,7 @@ function draw() {
 }
 function roundRect(x, y, w, h, r) { if (w <= 0) return; r = Math.min(r, w / 2); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
 
-// ---------- scrubbing (native scroll = 1:1 finger speed with momentum) ----------
+// ---------- scrubbing: native scroll for wheel/trackpad; finger and mouse drags are handled below ----------
 sc.addEventListener('scroll', () => {
   if (Math.abs(sc.scrollLeft - setLeft) <= 1) return; // our own scroll
   if (playing) pause();
@@ -291,11 +291,37 @@ sc.addEventListener('touchmove', e => {
 sc.addEventListener('touchend', e => { if (e.touches.length < 2) pinch = null; });
 sc.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoom(Math.exp(-e.deltaY * 0.01)); } }, { passive: false });
 
-// ---------- tap to select ----------
-let down = null;
-sc.addEventListener('pointerdown', e => down = { x: e.clientX, y: e.clientY });
+// ---------- drag (slower than the finger, with a gentle glide) and tap to select ----------
+const SPEED = 0.6; // timeline moves 0.6 px per px of finger travel
+let drag = null, vel = 0, glide = 0;
+function moveBy(px) {
+  if (playing) pause();
+  t = Math.min(total(), Math.max(0, t + px / pps));
+  scrollTo(t); seekPreview(); draw();
+}
+sc.addEventListener('pointerdown', e => {
+  cancelAnimationFrame(glide);
+  if (drag || pinch) { drag = null; return; } // second finger = pinch, not drag
+  drag = { x: e.clientX, y: e.clientY, last: e.clientX, at: performance.now(), moved: 0, id: e.pointerId }; vel = 0;
+  sc.setPointerCapture(e.pointerId);
+});
+sc.addEventListener('pointermove', e => {
+  if (!drag || pinch || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.last, now = performance.now();
+  vel = 0.7 * vel + 0.3 * (dx * SPEED / Math.max(now - drag.at, 1)); // px per ms
+  drag.last = e.clientX; drag.at = now; drag.moved += Math.abs(dx);
+  if (drag.moved > 6 && clips.length) moveBy(-dx * SPEED);
+});
+sc.addEventListener('pointercancel', () => drag = null);
 sc.addEventListener('pointerup', e => {
-  if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) return;
+  const d = drag; drag = null;
+  if (!d || e.pointerId !== d.id || pinch) return;
+  if (d.moved > 6) {
+    if (performance.now() - d.at > 80) vel = 0; // finger stopped before lifting: no glide
+    const step = () => { vel *= 0.94; if (Math.abs(vel) < 0.01 || !clips.length) return; moveBy(-vel * 16); glide = requestAnimationFrame(step); };
+    glide = requestAnimationFrame(step);
+    return;
+  }
   const r = sc.getBoundingClientRect(), y = e.clientY - r.top;
   const at = t + (e.clientX - r.left - W / 2) / pps;
   if (y >= TRACK_Y && y <= TRACK_Y + TRACK_H && at >= 0 && at <= total()) { const i = locate(at).i; sel = sel === i ? -1 : i; }
@@ -344,6 +370,7 @@ $('del').onclick = () => {
   t = Math.min(i < clips.length ? startOf(i) : total(), total());
   sp.style.width = (total() * pps + W) + 'px'; scrollTo(t); seekPreview(); draw();
   ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = !clips.length);
+  if (!clips.length) { v.removeAttribute('src'); v.load(); $('empty').hidden = false; } // nothing left: clear the preview
   toast('Clip deleted');
 };
 
@@ -352,7 +379,7 @@ const MB = 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabun
 const ZIP = 'https://cdn.jsdelivr.net/npm/client-zip@2.5.1/index.js';
 const dlg = $('dlg');
 let downloads = null; window.claude?.use?.('downloads').then(d => downloads = d).catch(() => {});
-let stop = false, out = null;
+let stop = false, out = null, vids = [];
 
 $('exp').onclick = () => {
   if (playing) pause();
@@ -436,18 +463,20 @@ async function run(separate) {
   $('wTitle').textContent = 'Exporting…'; $('wStop').textContent = 'Cancel';
   $('wInfo').textContent = 'Loading the exporter…';
   $('files').replaceChildren(); const bar = $('prog').firstChild; bar.style.width = '0';
-  const list = clips.slice();
+  const list = clips.slice(); vids = [];
   try {
     const M = await import(MB);
     const input = new M.Input({ source: new M.BlobSource(srcFile), formats: M.ALL_FORMATS });
     $('wInfo').textContent = 'Cutting… keep this page open.';
     if (!separate) {
       out = { fname: name + '_edit.mp4', blob: await cut(M, input, list, p => bar.style.width = p * 100 + '%') };
+      vids = [out];
     } else {
       const files = [];
       for (let i = 0; i < list.length; i++) {
         const blob = await cut(M, input, [list[i]], p => bar.style.width = (i + p) / list.length * 100 + '%');
         files.push({ name: `${name}_clip${String(i + 1).padStart(2, '0')}.mp4`, input: blob, lastModified: new Date() });
+        vids.push({ fname: files[i].name, blob });
       }
       $('wInfo').textContent = 'Zipping…';
       const { downloadZip } = await import(ZIP);
@@ -462,12 +491,17 @@ async function run(separate) {
   if (stop) return;
   bar.style.width = '100%';
   $('wTitle').textContent = 'Done'; $('wStop').textContent = 'Close';
-  $('wInfo').textContent = 'Tap Save to keep the file.';
-  const li = document.createElement('li'), s = document.createElement('span'), b = document.createElement('button');
-  s.textContent = out.fname + ' · ' + (out.blob.size / 1048576).toFixed(1) + ' MB';
-  b.className = 'cta'; b.textContent = 'Save';
-  b.onclick = () => save(out, b);
-  li.append(s, b); $('files').append(li);
+  // The share sheet's "Save Video" puts files in the iPhone Photos app; it isn't offered everywhere.
+  const photos = vids.map(o => new File([o.blob], o.fname, { type: 'video/mp4' }));
+  const canPhotos = !!navigator.canShare?.({ files: photos });
+  $('wInfo').textContent = canPhotos ? 'Save to Photos, then tap “Save Video” in the menu. Or save as a file.' : 'Tap Save to keep the file.';
+  const row = (label, cls, fn) => { const li = document.createElement('li'), s = document.createElement('span'), b = document.createElement('button');
+    s.textContent = label; b.className = cls; b.textContent = cls === 'cta' && canPhotos ? 'Save to Photos' : 'Save'; b.onclick = () => fn(b); li.append(s, b); $('files').append(li); };
+  if (canPhotos) row(photos.length + (photos.length === 1 ? ' video' : ' videos'), 'cta', async b => {
+    try { await navigator.share({ files: photos }); b.textContent = 'Done'; }
+    catch (e) { if (e?.name !== 'AbortError') toast('Could not open the save menu'); }
+  });
+  row(out.fname + ' · ' + (out.blob.size / 1048576).toFixed(1) + ' MB', canPhotos ? 'pill' : 'cta', b => save(out, b));
 }
 async function save(o, b) {
   if (!downloads) { // outside claude.ai (e.g. your own GitHub Pages site) a normal download link works
