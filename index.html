@@ -27,6 +27,7 @@ header h1{font-size:16px;font-weight:600;margin:0 auto 0 4px}
 #bar span{flex:1}#bar b{font-weight:500}#bar i{color:var(--dim);font-style:normal}
 #play{font-size:0}
 #play svg{width:26px;height:26px;fill:var(--ink)}
+#snd svg{width:22px;height:22px;fill:none;stroke:var(--ink);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 #tl{position:relative;flex:0 0 150px;overflow:hidden;touch-action:none}
 #tl canvas{position:absolute;inset:0;width:100%;height:100%}
 #sc{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;touch-action:none}
@@ -64,7 +65,7 @@ dialog p{margin:0 0 16px;color:#bbb;font-size:14px}
   <video id="v" playsinline preload="auto"></video>
   <div id="empty"><div><button class="cta" id="imp2">Import a video</button><p>Then drag the timeline, pinch to zoom, split and delete.</p></div></div>
 </div>
-<div id="bar"><span><b id="cur">00:00</b> <i>/ <span id="tot" style="flex:none">00:00</span></i></span><button id="play" aria-label="Play" disabled><svg viewBox="0 0 24 24" id="pi"><path d="M7 4.5v15l12-7.5z"/></svg></button><span></span></div>
+<div id="bar"><span><b id="cur">00:00</b> <i>/ <span id="tot" style="flex:none">00:00</span></i></span><button id="play" aria-label="Play" disabled><svg viewBox="0 0 24 24" id="pi"><path d="M7 4.5v15l12-7.5z"/></svg></button><span style="display:flex;justify-content:flex-end"><button id="snd" aria-label="Turn preview sound on" aria-pressed="false"><svg viewBox="0 0 24 24" id="si"></svg></button></span></div>
 <div id="tl"><canvas id="cv"></canvas><div id="sc"><div id="sp"></div></div></div>
 <div id="hint">Drag to move · pinch (or Ctrl + scroll) to zoom · tap a clip to select it</div>
 <nav>
@@ -360,9 +361,20 @@ addEventListener('keydown', e => {
 
 // ---------- split, delete, undo & redo ----------
 // iOS shows no video frames until a video has played once: play it muted and invisible, then stop.
+// Preview is silent unless turned on, so music from other apps keeps playing and the preview never fights it for audio.
+let sound = false;
+const SPK = '<path d="M4 9h4l5-4v14l-5-4H4z"/>';
+function setSound(on) {
+  sound = on; v.muted = !on;
+  $('si').innerHTML = SPK + (on ? '<path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>' : '<path d="M17 9l5 6M22 9l-5 6"/>');
+  $('snd').ariaLabel = on ? 'Turn preview sound off' : 'Turn preview sound on'; $('snd').ariaPressed = on;
+  try { if (navigator.audioSession) navigator.audioSession.type = on ? 'playback' : 'ambient'; } catch {} // Safari: 'ambient' mixes with other apps' music
+}
+setSound(false);
+$('snd').onclick = () => setSound(!sound);
 function unlock() {
   v.style.opacity = 0; v.muted = true;
-  v.play().then(() => v.pause()).catch(() => {}).finally(() => { v.muted = false; v.style.opacity = ''; if (clips.length) { seekBusy = false; seekPreview(); } });
+  v.play().then(() => v.pause()).catch(() => {}).finally(() => { v.muted = !sound; v.style.opacity = ''; if (clips.length) { seekBusy = false; seekPreview(); } });
 }
 let past = [], future = []; // snapshots of clips as JSON
 const snap = () => { past.push(JSON.stringify(clips)); future = []; };
@@ -486,6 +498,44 @@ async function cut(M, input, ranges, onp, date = new Date()) {
   return bt.blob();
 }
 
+// Joined export, exact at every cut: decodes the kept frames and encodes them again (audio is copied).
+// Slower than copying, but no deleted frames can come back at the joins.
+async function encodeJoin(M, input, ranges, onp) {
+  const vt = await input.getPrimaryVideoTrack(), at = await input.getPrimaryAudioTrack();
+  const bt = blobTarget(M);
+  const output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: false }), target: bt.target });
+  const vs = new M.VideoSampleSource({ codec: 'avc', quality: M.QUALITY_HIGH, keyFrameInterval: 2 });
+  output.addVideoTrack(vs, { rotation: vt.rotation });
+  let as = null;
+  if (at && at.codec) { as = new M.EncodedAudioPacketSource(at.codec); output.addAudioTrack(as); }
+  output.setMetadataTags({ date: new Date(), creationTime: new Date() });
+  await output.start();
+  const vsink = new M.VideoSampleSink(vt), asink = as && new M.EncodedPacketSink(at);
+  const ameta = as && { decoderConfig: await at.getDecoderConfig() };
+  const all = ranges.reduce((a, r) => a + r.e - r.s, 0);
+  let outT = 0;
+  for (const r of ranges) {
+    if (asink) { // audio first: it is small, so the muxer can hold it while the video catches up
+      for (let p = await asink.getPacket(r.s) || await asink.getFirstPacket(); p && p.timestamp < r.e && !stop; p = await asink.getNextPacket(p)) {
+        const ts = p.timestamp - r.s + outT;
+        if (ts < outT - 1e-6) continue;
+        await as.add(p.clone({ timestamp: ts }), ameta); ameta.decoderConfig = undefined;
+      }
+    }
+    for await (const f of vsink.samples(r.s, r.e)) {
+      if (stop) { f.close(); throw new Error('stopped'); }
+      const ts = Math.max(outT, f.timestamp - r.s + outT);
+      f.setTimestamp(ts); f.setDuration(Math.min(f.duration, r.e - r.s + outT - ts));
+      await vs.add(f); f.close();
+      onp(ts / all);
+    }
+    outT += r.e - r.s;
+  }
+  if (stop) throw new Error('stopped');
+  await output.finalize();
+  return bt.blob();
+}
+
 async function run(separate) {
   stop = false; out = null;
   $('pick').hidden = true; $('work').hidden = false;
@@ -498,7 +548,15 @@ async function run(separate) {
     const input = new M.Input({ source: new M.BlobSource(srcFile), formats: M.ALL_FORMATS });
     $('wInfo').textContent = 'Cutting… keep this page open.';
     if (!separate) {
-      out = { fname: name + '_edit.mp4', blob: await cut(M, input, list, p => bar.style.width = p * 100 + '%') };
+      const onp = p => bar.style.width = p * 100 + '%';
+      // Copy (fast) is exact when every later clip starts on a key frame; otherwise re-encode.
+      const vsink = new M.EncodedPacketSink(await input.getPrimaryVideoTrack());
+      let exact = true;
+      for (const r of list.slice(1)) if (Math.abs(((await vsink.getKeyPacket(r.s))?.timestamp ?? -9) - r.s) > 0.02) exact = false;
+      const vt = await input.getPrimaryVideoTrack();
+      const enc = !exact && await M.canEncodeVideo('avc', { width: vt.codedWidth, height: vt.codedHeight });
+      if (enc) $('wInfo').textContent = 'Rebuilding the video so every cut is exact. Long videos take a few minutes; keep this page open.';
+      out = { fname: name + '_edit.mp4', blob: enc ? await encodeJoin(M, input, list, onp) : await cut(M, input, list, onp) };
       vids = [out];
     } else {
       const files = [], t0 = Date.now() - list.length * 1000; // clip 1 oldest, last clip newest
