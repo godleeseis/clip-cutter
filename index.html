@@ -440,7 +440,7 @@ function blobTarget(M) {
 
 // Writes the given source ranges back to back into one MP4. Each range starts at the key frame
 // at or before its start, because only key frames can begin a copied video.
-async function cut(M, input, ranges, onp) {
+async function cut(M, input, ranges, onp, date = new Date()) {
   const vt = await input.getPrimaryVideoTrack(), at = await input.getPrimaryAudioTrack();
   if (!vt) throw new Error('no video track found');
   const bt = blobTarget(M);
@@ -448,6 +448,7 @@ async function cut(M, input, ranges, onp) {
   const vs = new M.EncodedVideoPacketSource(vt.codec); output.addVideoTrack(vs, { rotation: vt.rotation });
   let as = null;
   if (at && at.codec) { as = new M.EncodedAudioPacketSource(at.codec); output.addAudioTrack(as); }
+  output.setMetadataTags({ date, creationTime: date }); // Photos sorts by this, so clips keep their order
   await output.start();
   const vsink = new M.EncodedPacketSink(vt), asink = as && new M.EncodedPacketSink(at);
   const vmeta = { decoderConfig: await vt.getDecoderConfig() }, ameta = as && { decoderConfig: await at.getDecoderConfig() };
@@ -457,20 +458,23 @@ async function cut(M, input, ranges, onp) {
     const key = (await vsink.getKeyPacket(r.s)) || (await vsink.getFirstKeyPacket());
     const k = key.timestamp, end = await vsink.getPacket(r.e);
     const vEnd = end && end.timestamp > k && (await vsink.getNextPacket(end)) ? end : null; // no end packet = run to the video's last frame
+    // The first range is exact: frames from the key frame up to its start get negative times, which MP4
+    // hides with an edit list. Later ranges (joined export) can't hide them, so they start at the key frame.
+    const o = outT === 0 ? r.s : k;
     let last = outT;
     for await (const p of vsink.packets(key, vEnd || undefined)) {
       if (stop) throw new Error('stopped');
       if (!vEnd && p.timestamp >= r.e) break;
-      const ts = Math.max(0, p.timestamp - k + outT);
+      const ts = p.timestamp - o + outT;
       await vs.add(p.clone({ timestamp: ts }), vmeta); vmeta.decoderConfig = undefined;
       last = Math.max(last, ts + p.duration);
       onp((done + Math.min(r.e - r.s, p.timestamp - r.s)) / all);
     }
     if (asink) {
-      const a0 = (await asink.getPacket(k)) || (await asink.getFirstPacket());
+      const a0 = (await asink.getPacket(o)) || (await asink.getFirstPacket());
       // audio runs exactly as long as the copied video, so the next clip's audio follows with no gap
-      for (let p = a0; p && p.timestamp - k + outT < last && !stop; p = await asink.getNextPacket(p)) {
-        const ts = p.timestamp - k + outT;
+      for (let p = a0; p && p.timestamp - o + outT < last && !stop; p = await asink.getNextPacket(p)) {
+        const ts = p.timestamp - o + outT;
         if (ts < outT - 1e-6) continue;
         await as.add(p.clone({ timestamp: ts }), ameta); ameta.decoderConfig = undefined;
       }
@@ -497,9 +501,9 @@ async function run(separate) {
       out = { fname: name + '_edit.mp4', blob: await cut(M, input, list, p => bar.style.width = p * 100 + '%') };
       vids = [out];
     } else {
-      const files = [];
+      const files = [], t0 = Date.now() - list.length * 1000; // clip 1 oldest, last clip newest
       for (let i = 0; i < list.length; i++) {
-        const blob = await cut(M, input, [list[i]], p => bar.style.width = (i + p) / list.length * 100 + '%');
+        const blob = await cut(M, input, [list[i]], p => bar.style.width = (i + p) / list.length * 100 + '%', new Date(t0 + i * 1000));
         files.push({ name: `${name}_clip${String(i + 1).padStart(2, '0')}.mp4`, input: blob, lastModified: new Date() });
         vids.push({ fname: files[i].name, blob });
       }
