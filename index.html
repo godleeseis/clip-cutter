@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Clip cutter</title>
+<meta name="claude:search" content="A phone-style video editor: import a video, scrub a thumbnail timeline under a fixed center playhead, pinch to zoom the timeline, split the video into clips and delete clips. Export the whole edit as one MP4 or every clip as its own MP4 in a zip file; handles videos from under a minute to over 40 minutes. Dark mobile editor look, like CapCut or other short-video editing apps.">
+<style>
+:root{color-scheme:dark;--bg:#000;--panel:#1a1a1a;--ink:#f2f2f2;--dim:#8a8a8a;--acc:#18c6d8}
+[hidden]{display:none!important}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;background:var(--panel);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;overflow:hidden;user-select:none;-webkit-user-select:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;min-height:44px;min-width:44px;border-radius:10px}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button:disabled{opacity:.35;cursor:default}
+header{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--panel)}
+header h1{font-size:16px;font-weight:600;margin:0 auto 0 4px}
+.pill{background:#2c2c2c;padding:0 14px;font-size:14px}
+.cta{background:var(--acc);color:#001a1d;font-weight:600;padding:0 16px;font-size:14px}
+#stage{flex:1 1 45%;background:var(--bg);display:grid;place-items:center;position:relative;min-height:160px}
+#stage video{width:100%;height:100%;object-fit:contain;display:block}
+#empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px}
+#empty .cta{min-height:52px;font-size:16px;padding:0 24px}
+#empty p{color:var(--dim);margin:12px 0 0}
+#bar{display:flex;align-items:center;padding:4px 12px;font-variant-numeric:tabular-nums;font-size:13px}
+#bar span{flex:1}#bar b{font-weight:500}#bar i{color:var(--dim);font-style:normal}
+#play{font-size:0}
+#play svg{width:26px;height:26px;fill:var(--ink)}
+#tl{position:relative;flex:0 0 150px;touch-action:pan-x}
+#tl canvas{position:absolute;inset:0;width:100%;height:100%}
+#sc{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;touch-action:pan-x}
+#sc::-webkit-scrollbar{display:none}
+#sp{height:100%}
+#hint{color:var(--dim);font-size:12px;text-align:center;padding:2px 12px 4px}
+nav{display:flex;justify-content:center;gap:28px;padding:6px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #262626}
+nav button{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;padding:6px 10px}
+nav svg{width:24px;height:24px;stroke:var(--ink);fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+dialog{background:#222;color:var(--ink);border:0;border-radius:18px;padding:20px;width:min(92vw,400px)}
+dialog::backdrop{background:#000a}
+dialog h2{margin:0 0 6px;font-size:19px}
+dialog p{margin:0 0 16px;color:#bbb;font-size:14px}
+.opt{display:block;width:100%;text-align:left;background:#2e2e2e;padding:12px 14px;margin-bottom:10px}
+.opt b{display:block}.opt small{color:var(--dim)}
+.row{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+#prog{height:8px;background:#333;border-radius:4px;overflow:hidden;margin:6px 0 16px}
+#prog div{height:100%;width:0;background:var(--acc)}
+#files{list-style:none;margin:0 0 14px;padding:0;max-height:40vh;overflow:auto}
+#files li{display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid #333}
+#files li span{flex:1;font-size:14px}
+#toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:#333;padding:8px 14px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.on{opacity:1}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Clip cutter</h1>
+  <button class="pill" id="imp">Import</button>
+  <button class="cta" id="exp" disabled>Export</button>
+  <input type="file" id="file" accept="video/*" hidden>
+</header>
+<div id="stage">
+  <video id="v" playsinline preload="auto"></video>
+  <div id="empty"><div><button class="cta" id="imp2">Import a video</button><p>Then drag the timeline, pinch to zoom, split and delete.</p></div></div>
+</div>
+<div id="bar"><span><b id="cur">00:00</b> <i>/ <span id="tot" style="flex:none">00:00</span></i></span><button id="play" aria-label="Play" disabled><svg viewBox="0 0 24 24" id="pi"><path d="M7 4.5v15l12-7.5z"/></svg></button><span></span></div>
+<div id="tl"><canvas id="cv"></canvas><div id="sc"><div id="sp"></div></div></div>
+<div id="hint">Drag to move · pinch (or Ctrl + scroll) to zoom · tap a clip to select it</div>
+<nav>
+  <button id="split" disabled><svg viewBox="0 0 24 24"><path d="M12 3v18M7 7l-3 5 3 5M17 7l3 5-3 5"/></svg>Split</button>
+  <button id="del" disabled><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>Delete</button>
+</nav>
+
+<dialog id="dlg">
+  <div id="pick">
+    <h2>Export</h2>
+    <p id="pickInfo"></p>
+    <button class="opt" id="eFull"><b>Full video</b><small id="eFullS"></small></button>
+    <button class="opt" id="eClips"><b>Each clip separately</b><small id="eClipsS"></small></button>
+    <div class="row"><button class="pill" id="eCancel">Cancel</button></div>
+  </div>
+  <div id="work" hidden>
+    <h2 id="wTitle">Exporting…</h2>
+    <p id="wInfo"></p>
+    <div id="prog"><div></div></div>
+    <ul id="files"></ul>
+    <div class="row"><button class="pill" id="wStop">Cancel</button></div>
+  </div>
+</dialog>
+<div id="toast" role="status"></div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const v = $('v'), sc = $('sc'), sp = $('sp'), cv = $('cv'), ctx = cv.getContext('2d');
+const RULER = 26, TRACK_Y = 40, TRACK_H = 56, TILE = 50, GAP = 2;
+
+let url = null, srcFile = null, name = 'video', dur = 0;
+let clips = [];          // [{s,e}] source seconds, in timeline order
+let pps = 60;            // timeline pixels per second
+let t = 0;               // timeline time at the playhead
+let sel = -1;            // selected clip index
+let thumbs = [], thumbT = 1, aspect = 16 / 9;
+let playing = false, setLeft = -1, W = 0, H = 0, dpr = 1;
+
+const fmt = s => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = Math.floor(s % 60), p = n => String(n).padStart(2, '0'); return (h ? h + ':' : '') + p(m) + ':' + p(x); };
+const total = () => clips.reduce((a, c) => a + c.e - c.s, 0);
+const toast = msg => { const el = $('toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => el.classList.remove('on'), 1800); };
+
+// timeline time -> {i, src}
+function locate(tt) {
+  let o = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const d = clips[i].e - clips[i].s;
+    if (tt < o + d || i === clips.length - 1) return { i, src: clips[i].s + Math.min(Math.max(tt - o, 0), d), o };
+    o += d;
+  }
+  return { i: -1, src: 0, o: 0 };
+}
+const startOf = i => clips.slice(0, i).reduce((a, c) => a + c.e - c.s, 0);
+
+// ---------- import ----------
+$('imp').onclick = $('imp2').onclick = () => $('file').click();
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  if (url) URL.revokeObjectURL(url);
+  srcFile = f; url = URL.createObjectURL(f); name = f.name.replace(/\.[^.]+$/, '') || 'video';
+  v.src = url; v.muted = true; v.play().then(() => v.pause()).catch(() => {}).finally(() => v.muted = false); e.target.value = '';
+  v.onloadedmetadata = () => {
+    dur = v.duration;
+    if (!isFinite(dur) || dur <= 0) { toast('Could not read this video'); return; }
+    aspect = (v.videoWidth / v.videoHeight) || aspect;
+    clips = [{ s: 0, e: dur }]; sel = -1; t = 0;
+    pps = clampP((W * 0.8) / dur); // fit the whole video on screen
+    $('empty').hidden = true;
+    ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = false);
+    layout(); makeThumbs();
+  };
+  v.onerror = () => toast('This video format is not supported here');
+};
+
+// Coarse pass gives an overview of the whole video; finer frames are fetched for visible tiles when zoomed in.
+let tv = null, fine = new Map(), want = [], thumbBusy = false;
+async function grab(time) {
+  tv.currentTime = Math.min(dur - 0.05, time);
+  await new Promise(r => { tv.onseeked = r; setTimeout(r, 3000); }); // never hang if a seek is dropped
+  const h = TRACK_H * 2, c = document.createElement('canvas'); c.width = Math.round(h * aspect); c.height = h;
+  c.getContext('2d').drawImage(tv, 0, 0, c.width, c.height);
+  return c;
+}
+async function makeThumbs() {
+  const my = url;
+  thumbBusy = false; // an old fetch may be stuck on the previous video
+  tv?.removeAttribute('src'); tv = document.createElement('video'); tv.muted = true; tv.playsInline = true; tv.preload = 'auto'; tv.src = url;
+  tv.play().then(() => tv.pause()).catch(() => {}); // iOS loads no frames until play()
+  await new Promise(r => { tv.onloadeddata = r; setTimeout(r, 4000); });
+  tv.pause();
+  thumbT = Math.max(0.5, dur / 120); thumbs = []; fine = new Map(); want = [];
+  const n = Math.ceil(dur / thumbT);
+  for (let i = 0; i < n; i++) {
+    if (url !== my) return; // another video was imported
+    thumbs[i] = await grab(i * thumbT + thumbT / 2);
+    if (i % 4 === 3) draw();
+  }
+  draw(); pumpFine();
+}
+async function pumpFine() {
+  if (thumbBusy || !tv || thumbs.length * thumbT < dur - thumbT) return;
+  thumbBusy = true;
+  const my = url;
+  while (want.length && url === my) {
+    const k = want.pop();
+    if (fine.has(k)) continue;
+    fine.set(k, await grab(k));
+    if (fine.size > 600) fine.delete(fine.keys().next().value); // keep memory bounded
+    draw();
+  }
+  thumbBusy = false;
+}
+function thumbAt(src) {
+  const q = 2 ** Math.ceil(Math.log2(Math.max(0.25, TILE / pps))); // seconds per tile, on a power-of-2 grid
+  const coarse = thumbs[Math.min(thumbs.length - 1, Math.floor(src / thumbT))];
+  if (q >= thumbT) return coarse;
+  const k = Math.floor(src / q) * q + q / 2;
+  const f = fine.get(k);
+  if (!f && !want.includes(k)) want.push(k);
+  return f || coarse;
+}
+
+// ---------- layout & drawing ----------
+function layout() {
+  W = sc.clientWidth; H = sc.clientHeight; dpr = devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr;
+  sp.style.width = (total() * pps + W) + 'px';
+  scrollTo(t); draw();
+}
+function scrollTo(tt) { setLeft = Math.round(tt * pps); sc.scrollLeft = setLeft; }
+const ro = new ResizeObserver(layout); ro.observe(sc);
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#1a1a1a'; ctx.fillRect(0, 0, W, H);
+  const x0 = W / 2 - t * pps; // screen x of timeline time 0
+  const tot = total();
+  $('cur').textContent = fmt(t); $('tot').textContent = fmt(tot);
+  if (!clips.length) { ctx.fillStyle = '#666'; ctx.font = '13px system-ui'; ctx.textAlign = 'center'; ctx.fillText(dur ? 'Everything is deleted — import again' : 'No video yet', W / 2, TRACK_Y + TRACK_H / 2); }
+
+  // ruler: label step keeps labels about 70px apart
+  const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+  const step = steps.find(s => s * pps >= 70) || 3600;
+  ctx.font = '11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const first = Math.max(0, Math.floor(-x0 / pps / step) * step);
+  for (let s = first; s <= tot + 0.001 && x0 + s * pps < W + 40; s += step) {
+    const x = x0 + s * pps;
+    ctx.fillStyle = '#8a8a8a'; ctx.fillText(step < 1 && s % 1 ? s.toFixed(1) + 's' : fmt(s), x, RULER / 2);
+    ctx.fillStyle = '#555'; ctx.fillRect(x + step * pps / 2 - 1, RULER / 2 - 1, 2, 2);
+  }
+
+  // clips
+  let o = 0;
+  clips.forEach((c, i) => {
+    const d = c.e - c.s, cx = x0 + o * pps, cw = d * pps; o += d;
+    if (cx > W || cx + cw < 0) return;
+    const a = Math.max(cx, -10) , b = Math.min(cx + cw, W + 10);
+    ctx.save(); ctx.beginPath(); roundRect(cx + (i ? GAP / 2 : 0), TRACK_Y, cw - (i ? GAP / 2 : 0) - (i < clips.length - 1 ? GAP / 2 : 0), TRACK_H, 6); ctx.clip();
+    ctx.fillStyle = '#2b2b2b'; ctx.fillRect(a, TRACK_Y, b - a, TRACK_H);
+    // tiles anchored to clip start; each shows the nearest thumbnail
+    const k0 = Math.max(0, Math.floor((a - cx) / TILE));
+    for (let k = k0, x = cx + k0 * TILE; x < b; k++, x += TILE) {
+      const src = c.s + (k * TILE + TILE / 2) / pps;
+      const th = thumbAt(src);
+      if (!th) continue;
+      const sw = Math.min(th.width, th.height * (TILE / TRACK_H)); // cover-crop to a square-ish tile
+      ctx.drawImage(th, (th.width - sw) / 2, 0, sw, th.height, x, TRACK_Y, TILE, TRACK_H);
+    }
+    ctx.restore();
+    if (i === sel) {
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); roundRect(cx + 1, TRACK_Y - 1, cw - 2, TRACK_H + 2, 6); ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(cx, TRACK_Y - 1, 10, TRACK_H + 2); ctx.fillRect(cx + cw - 10, TRACK_Y - 1, 10, TRACK_H + 2);
+      ctx.fillStyle = '#888'; ctx.fillRect(cx + 4, TRACK_Y + TRACK_H / 2 - 8, 2, 16); ctx.fillRect(cx + cw - 6, TRACK_Y + TRACK_H / 2 - 8, 2, 16);
+    }
+    if (cw > 44) {
+      ctx.font = '600 11px system-ui'; ctx.textAlign = 'left';
+      const lbl = d < 60 ? d.toFixed(1) + 's' : fmt(d), lx = Math.max(cx + 14, 4);
+      ctx.fillStyle = '#0009'; ctx.fillRect(lx - 3, TRACK_Y + 3, ctx.measureText(lbl).width + 6, 15);
+      ctx.fillStyle = '#fff'; ctx.fillText(lbl, lx, TRACK_Y + 11);
+    }
+  });
+
+  if (want.length > 40) want = want.slice(-40); // only what is on screen now
+  pumpFine();
+
+  // playhead
+  ctx.fillStyle = '#fff'; ctx.fillRect(W / 2 - 1, RULER - 2, 2, H - RULER - 4);
+  ctx.beginPath(); ctx.arc(W / 2, RULER - 2, 3, 0, 7); ctx.fill();
+}
+function roundRect(x, y, w, h, r) { if (w <= 0) return; r = Math.min(r, w / 2); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+
+// ---------- scrubbing (native scroll = 1:1 finger speed with momentum) ----------
+sc.addEventListener('scroll', () => {
+  if (Math.abs(sc.scrollLeft - setLeft) <= 1) return; // our own scroll
+  if (playing) pause();
+  t = Math.min(total(), sc.scrollLeft / pps);
+  seekPreview(); draw();
+}, { passive: true });
+
+let seekBusy = false, seekWant = null;
+function seekPreview() {
+  const L = locate(t); if (L.i < 0) return;
+  seekWant = L.src;
+  if (seekBusy) return; // drop intermediate seeks so scrubbing stays smooth
+  seekBusy = true; v.currentTime = seekWant; seekWant = null;
+}
+v.addEventListener('seeked', () => { seekBusy = false; if (seekWant != null && !playing) seekPreview(); });
+
+// ---------- zoom: pinch on touch, Ctrl/⌘ + wheel or trackpad pinch on desktop ----------
+const clampP = p => Math.min(600, 8e6 / Math.max(total(), 1), Math.max(Math.min(2, W * 0.5 / Math.max(total(), 1)), p)); // browsers cap element width near 10M px
+const zoom = f => { if (!clips.length) return; pps = clampP(pps * f); sp.style.width = (total() * pps + W) + 'px'; scrollTo(t); draw(); };
+let pinch = null;
+const dist = e => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+sc.addEventListener('touchstart', e => { if (e.touches.length === 2) { pinch = { d: dist(e), p: pps }; if (playing) pause(); } }, { passive: true });
+sc.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  zoom(pinch.p * dist(e) / pinch.d / pps);
+}, { passive: false });
+sc.addEventListener('touchend', e => { if (e.touches.length < 2) pinch = null; });
+sc.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoom(Math.exp(-e.deltaY * 0.01)); } }, { passive: false });
+
+// ---------- tap to select ----------
+let down = null;
+sc.addEventListener('pointerdown', e => down = { x: e.clientX, y: e.clientY });
+sc.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) return;
+  const r = sc.getBoundingClientRect(), y = e.clientY - r.top;
+  const at = t + (e.clientX - r.left - W / 2) / pps;
+  if (y >= TRACK_Y && y <= TRACK_Y + TRACK_H && at >= 0 && at <= total()) { const i = locate(at).i; sel = sel === i ? -1 : i; }
+  else sel = -1;
+  draw();
+});
+
+// ---------- playback across clips ----------
+const PLAY = '<path d="M7 4.5v15l12-7.5z"/>', PAUSE = '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>';
+function play() {
+  if (!clips.length) return;
+  if (t >= total() - 0.05) t = 0;
+  const L = locate(t); v.currentTime = L.src;
+  playing = true; $('pi').innerHTML = PAUSE; $('play').ariaLabel = 'Pause';
+  v.play().catch(() => pause());
+  requestAnimationFrame(tick);
+}
+function pause() { playing = false; v.pause(); $('pi').innerHTML = PLAY; $('play').ariaLabel = 'Play'; }
+function tick() {
+  if (!playing) return;
+  const L = locate(t), c = clips[L.i];
+  if (v.currentTime >= c.e - 0.03 || v.ended) {
+    if (L.i + 1 < clips.length) { t = startOf(L.i + 1); v.currentTime = clips[L.i + 1].s; if (v.paused) v.play(); }
+    else { t = total(); pause(); }
+  } else if (!v.seeking) t = L.o + Math.max(0, v.currentTime - c.s);
+  scrollTo(t); draw();
+  requestAnimationFrame(tick);
+}
+$('play').onclick = () => playing ? pause() : play();
+addEventListener('keydown', e => { if (e.code === 'Space' && clips.length && e.target.tagName !== 'BUTTON') { e.preventDefault(); playing ? pause() : play(); } });
+
+// ---------- split & delete ----------
+$('split').onclick = () => {
+  if (playing) pause();
+  const L = locate(t); if (L.i < 0) return;
+  const c = clips[L.i];
+  if (L.src - c.s < 0.1 || c.e - L.src < 0.1) { toast('Move the playhead inside a clip to split'); return; }
+  clips.splice(L.i, 1, { s: c.s, e: L.src }, { s: L.src, e: c.e });
+  sel = L.i + 1; draw(); toast('Split into ' + clips.length + ' clips');
+};
+$('del').onclick = () => {
+  if (playing) pause();
+  if (!clips.length) return;
+  const i = sel >= 0 ? sel : locate(t).i;
+  clips.splice(i, 1); sel = -1;
+  t = Math.min(i < clips.length ? startOf(i) : total(), total());
+  sp.style.width = (total() * pps + W) + 'px'; scrollTo(t); seekPreview(); draw();
+  ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = !clips.length);
+  toast('Clip deleted');
+};
+
+// ---------- export: copies the encoded video data (no re-recording), so long videos export in seconds ----------
+const MB = 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs';
+const ZIP = 'https://cdn.jsdelivr.net/npm/client-zip@2.5.1/index.js';
+const dlg = $('dlg');
+let downloads = null; window.claude?.use?.('downloads').then(d => downloads = d).catch(() => {});
+let stop = false, out = null;
+
+$('exp').onclick = () => {
+  if (playing) pause();
+  $('pick').hidden = false; $('work').hidden = true;
+  $('pickInfo').textContent = clips.length + (clips.length === 1 ? ' clip' : ' clips') + ' · ' + fmt(total()) + ' total';
+  $('eFullS').textContent = 'One MP4 with all clips joined';
+  $('eClipsS').textContent = 'A .zip with ' + clips.length + (clips.length === 1 ? ' MP4' : ' MP4s') + ', one per clip';
+  dlg.showModal();
+};
+$('eCancel').onclick = () => dlg.close();
+$('wStop').onclick = () => { stop = true; dlg.close(); };
+$('eFull').onclick = () => run(false);
+$('eClips').onclick = () => run(true);
+
+// Collects the output as Blob pieces (browsers can keep big Blobs on disk). The MP4 writer goes back to
+// patch a few header bytes, so a write inside existing data replaces that span using cheap Blob slices.
+function blobTarget(M) {
+  let segs = [], size = 0; // segs: [{p: start byte, b: Blob}] in order, no overlaps
+  const target = new M.StreamTarget(new WritableStream({ write({ data, position: pos }) {
+    const b = new Blob([data]), end = pos + b.size;
+    if (pos >= size) { if (pos > size) segs.push({ p: size, b: new Blob([new Uint8Array(pos - size)]) }); segs.push({ p: pos, b }); size = end; return; }
+    const next = [];
+    for (const s of segs) {
+      const se = s.p + s.b.size;
+      if (se <= pos || s.p >= end) { next.push(s); continue; }
+      if (s.p < pos) next.push({ p: s.p, b: s.b.slice(0, pos - s.p) });
+      if (se > end) next.push({ p: end, b: s.b.slice(end - s.p) });
+    }
+    next.push({ p: pos, b }); next.sort((x, y) => x.p - y.p); segs = next; size = Math.max(size, end);
+  } }), { chunked: true, chunkSize: 4 << 20 });
+  return { target, blob: () => new Blob(segs.map(s => s.b), { type: 'video/mp4' }) };
+}
+
+// Writes the given source ranges back to back into one MP4. Each range starts at the key frame
+// at or before its start, because only key frames can begin a copied video.
+async function cut(M, input, ranges, onp) {
+  const vt = await input.getPrimaryVideoTrack(), at = await input.getPrimaryAudioTrack();
+  if (!vt) throw new Error('no video track found');
+  const bt = blobTarget(M);
+  const output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: false }), target: bt.target });
+  const vs = new M.EncodedVideoPacketSource(vt.codec); output.addVideoTrack(vs, { rotation: vt.rotation });
+  let as = null;
+  if (at && at.codec) { as = new M.EncodedAudioPacketSource(at.codec); output.addAudioTrack(as); }
+  await output.start();
+  const vsink = new M.EncodedPacketSink(vt), asink = as && new M.EncodedPacketSink(at);
+  const vmeta = { decoderConfig: await vt.getDecoderConfig() }, ameta = as && { decoderConfig: await at.getDecoderConfig() };
+  let outT = 0, done = 0;
+  const all = ranges.reduce((a, r) => a + r.e - r.s, 0);
+  for (const r of ranges) {
+    const key = (await vsink.getKeyPacket(r.s)) || (await vsink.getFirstKeyPacket());
+    const k = key.timestamp, end = await vsink.getPacket(r.e);
+    const vEnd = end && end.timestamp > k && (await vsink.getNextPacket(end)) ? end : null; // no end packet = run to the video's last frame
+    let last = outT;
+    for await (const p of vsink.packets(key, vEnd || undefined)) {
+      if (stop) throw new Error('stopped');
+      if (!vEnd && p.timestamp >= r.e) break;
+      const ts = Math.max(0, p.timestamp - k + outT);
+      await vs.add(p.clone({ timestamp: ts }), vmeta); vmeta.decoderConfig = undefined;
+      last = Math.max(last, ts + p.duration);
+      onp((done + Math.min(r.e - r.s, p.timestamp - r.s)) / all);
+    }
+    if (asink) {
+      const a0 = (await asink.getPacket(k)) || (await asink.getFirstPacket());
+      // audio runs exactly as long as the copied video, so the next clip's audio follows with no gap
+      for (let p = a0; p && p.timestamp - k + outT < last && !stop; p = await asink.getNextPacket(p)) {
+        const ts = p.timestamp - k + outT;
+        if (ts < outT - 1e-6) continue;
+        await as.add(p.clone({ timestamp: ts }), ameta); ameta.decoderConfig = undefined;
+      }
+    }
+    done += r.e - r.s; outT = last;
+  }
+  if (stop) throw new Error('stopped');
+  await output.finalize();
+  return bt.blob();
+}
+
+async function run(separate) {
+  stop = false; out = null;
+  $('pick').hidden = true; $('work').hidden = false;
+  $('wTitle').textContent = 'Exporting…'; $('wStop').textContent = 'Cancel';
+  $('wInfo').textContent = 'Loading the exporter…';
+  $('files').replaceChildren(); const bar = $('prog').firstChild; bar.style.width = '0';
+  const list = clips.slice();
+  try {
+    const M = await import(MB);
+    const input = new M.Input({ source: new M.BlobSource(srcFile), formats: M.ALL_FORMATS });
+    $('wInfo').textContent = 'Cutting… keep this page open.';
+    if (!separate) {
+      out = { fname: name + '_edit.mp4', blob: await cut(M, input, list, p => bar.style.width = p * 100 + '%') };
+    } else {
+      const files = [];
+      for (let i = 0; i < list.length; i++) {
+        const blob = await cut(M, input, [list[i]], p => bar.style.width = (i + p) / list.length * 100 + '%');
+        files.push({ name: `${name}_clip${String(i + 1).padStart(2, '0')}.mp4`, input: blob, lastModified: new Date() });
+      }
+      $('wInfo').textContent = 'Zipping…';
+      const { downloadZip } = await import(ZIP);
+      out = { fname: name + '_clips.zip', blob: await downloadZip(files).blob() };
+    }
+  } catch (e) {
+    if (stop) return;
+    $('wTitle').textContent = 'Export failed'; $('wStop').textContent = 'Close';
+    $('wInfo').textContent = 'This video could not be cut here (' + (e?.message || e) + '). MP4 and MOV from phones work best.';
+    return;
+  }
+  if (stop) return;
+  bar.style.width = '100%';
+  $('wTitle').textContent = 'Done'; $('wStop').textContent = 'Close';
+  $('wInfo').textContent = 'Tap Save to keep the file.';
+  const li = document.createElement('li'), s = document.createElement('span'), b = document.createElement('button');
+  s.textContent = out.fname + ' · ' + (out.blob.size / 1048576).toFixed(1) + ' MB';
+  b.className = 'cta'; b.textContent = 'Save';
+  b.onclick = () => save(out, b);
+  li.append(s, b); $('files').append(li);
+}
+async function save(o, b) {
+  if (!downloads) { // outside claude.ai (e.g. your own GitHub Pages site) a normal download link works
+    const a = document.createElement('a'); a.href = URL.createObjectURL(o.blob); a.download = o.fname; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000); return;
+  }
+  try { await downloads.save({ filename: o.fname, data: o.blob }); b.textContent = 'Saved'; }
+  catch (e) { if (e?.code !== 'declined') toast('Could not save: ' + (e?.message || e?.code || 'error')); }
+}
+
+draw();
+}
+</script>
+</body>
+</html>
