@@ -33,7 +33,7 @@ header h1{font-size:16px;font-weight:600;margin:0 auto 0 4px}
 #sc::-webkit-scrollbar{display:none}
 #sp{height:100%}
 #hint{flex:none;color:var(--dim);font-size:12px;text-align:center;padding:2px 12px 4px}
-nav{flex:none;display:flex;justify-content:center;gap:28px;padding:6px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #262626}
+nav{flex:none;display:flex;justify-content:center;gap:12px;padding:6px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #262626}
 nav button{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;padding:6px 10px}
 nav svg{width:24px;height:24px;stroke:var(--ink);fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 dialog{background:#222;color:var(--ink);border:0;border-radius:18px;padding:20px;width:min(92vw,400px)}
@@ -68,6 +68,8 @@ dialog p{margin:0 0 16px;color:#bbb;font-size:14px}
 <div id="tl"><canvas id="cv"></canvas><div id="sc"><div id="sp"></div></div></div>
 <div id="hint">Drag to move · pinch (or Ctrl + scroll) to zoom · tap a clip to select it</div>
 <nav>
+  <button id="undo" disabled><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg>Undo</button>
+  <button id="redo" disabled><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></svg>Redo</button>
   <button id="split" disabled><svg viewBox="0 0 24 24"><path d="M12 3v18M7 7l-3 5 3 5M17 7l3 5-3 5"/></svg>Split</button>
   <button id="del" disabled><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>Delete</button>
 </nav>
@@ -127,15 +129,17 @@ $('file').onchange = e => {
   if (url) URL.revokeObjectURL(url);
   srcFile = f; url = URL.createObjectURL(f); name = f.name.replace(/\.[^.]+$/, '') || 'video';
   v.onplaying = () => { if (!playing) v.pause(); }; // only our Play button may play
-  v.src = url; v.muted = true; v.play().then(() => v.pause()).catch(() => {}).finally(() => v.muted = false); e.target.value = '';
+  clips = []; past = []; future = [];
+  v.src = url; unlock(); e.target.value = '';
   v.onloadedmetadata = () => {
+    v.onloadedmetadata = null; // once per import: reloading the preview after undo must not reset the clips
     dur = v.duration;
     if (!isFinite(dur) || dur <= 0) { toast('Could not read this video'); return; }
     aspect = (v.videoWidth / v.videoHeight) || aspect;
     clips = [{ s: 0, e: dur }]; sel = -1; t = 0;
     pps = clampP((W * 0.8) / dur); // fit the whole video on screen
     $('empty').hidden = true;
-    ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = false);
+    refresh();
     layout(); makeThumbs();
   };
   v.onerror = () => toast('This video format is not supported here');
@@ -351,26 +355,47 @@ function tick() {
   requestAnimationFrame(tick);
 }
 $('play').onclick = () => playing ? pause() : play();
-addEventListener('keydown', e => { if (e.code === 'Space' && clips.length && e.target.tagName !== 'BUTTON') { e.preventDefault(); playing ? pause() : play(); } });
+addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? $('redo').click() : $('undo').click(); return; } if (e.code === 'Space' && clips.length && e.target.tagName !== 'BUTTON') { e.preventDefault(); playing ? pause() : play(); } });
 
-// ---------- split & delete ----------
+// ---------- split, delete, undo & redo ----------
+// iOS shows no video frames until a video has played once: play it muted and invisible, then stop.
+function unlock() {
+  v.style.opacity = 0; v.muted = true;
+  v.play().then(() => v.pause()).catch(() => {}).finally(() => { v.muted = false; v.style.opacity = ''; if (clips.length) { seekBusy = false; seekPreview(); } });
+}
+let past = [], future = []; // snapshots of clips as JSON
+const snap = () => { past.push(JSON.stringify(clips)); future = []; };
+function refresh() {
+  const has = clips.length > 0;
+  t = Math.min(t, total());
+  sp.style.width = (total() * pps + W) + 'px'; scrollTo(t);
+  ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = !has);
+  $('undo').disabled = !past.length; $('redo').disabled = !future.length;
+  if (!has) { v.removeAttribute('src'); v.load(); $('empty').hidden = false; } // nothing left: clear the preview
+  else { $('empty').hidden = true; if (!v.getAttribute('src')) { v.src = url; unlock(); } else seekPreview(); }
+  draw();
+}
+const step = (from, to, msg) => { if (!from.length) return; if (playing) pause(); to.push(JSON.stringify(clips)); clips = JSON.parse(from.pop()); sel = -1; refresh(); toast(msg); };
+$('undo').onclick = () => step(past, future, 'Undo');
+$('redo').onclick = () => step(future, past, 'Redo');
+
 $('split').onclick = () => {
   if (playing) pause();
   const L = locate(t); if (L.i < 0) return;
   const c = clips[L.i];
   if (L.src - c.s < 0.1 || c.e - L.src < 0.1) { toast('Move the playhead inside a clip to split'); return; }
+  snap();
   clips.splice(L.i, 1, { s: c.s, e: L.src }, { s: L.src, e: c.e });
-  sel = L.i + 1; draw(); toast('Split into ' + clips.length + ' clips');
+  sel = L.i + 1; refresh(); toast('Split into ' + clips.length + ' clips');
 };
 $('del').onclick = () => {
   if (playing) pause();
   if (!clips.length) return;
   const i = sel >= 0 ? sel : locate(t).i;
-  clips.splice(i, 1); sel = -1;
-  t = Math.min(i < clips.length ? startOf(i) : total(), total());
-  sp.style.width = (total() * pps + W) + 'px'; scrollTo(t); seekPreview(); draw();
-  ['exp', 'play', 'split', 'del'].forEach(id => $(id).disabled = !clips.length);
-  if (!clips.length) { v.removeAttribute('src'); v.load(); $('empty').hidden = false; } // nothing left: clear the preview
+  snap(); clips.splice(i, 1); sel = -1;
+  t = i < clips.length ? startOf(i) : total();
+  refresh();
   toast('Clip deleted');
 };
 
